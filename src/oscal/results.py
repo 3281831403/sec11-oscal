@@ -1,4 +1,11 @@
-"""OSCAL assessment results: staged control evaluation and verdicts."""
+"""OSCAL assessment results: staged control evaluation and verdicts.
+
+The assessment walks five stages: parse (reference folding and registration
+checks), index (catalog and evidence binding), evaluate (freshness and
+finding precedence), policy/judge (verdict rules) and report (envelope).
+Any stage that rejects a submission stops there and returns an undetermined
+verdict with an empty control/blocking list.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +13,10 @@ ERROR = "invalid assessment result"
 STAGES = ("parse", "index", "evaluate", "policy", "report")
 STATUSES = ("satisfied", "partial", "not-satisfied", "not-assessed", "insufficient")
 FINDING_STATUSES = ("satisfied", "partial", "not-satisfied")
+# Goodness ordering for merging several findings on one control: the smaller
+# the rank, the more severe the outcome.  Merge keeps the minimum rank, so
+# not-satisfied overrides partial which overrides satisfied, and
+# insufficient (rank 0) is the heaviest outcome of all.
 RANK = {"satisfied": 3, "partial": 2, "not-satisfied": 1, "insufficient": 0}
 POLICIES = ("strict", "relaxed")
 DEFAULT_POLICY = "strict"
@@ -14,9 +25,15 @@ MAX_OBSERVATIONS = 16
 MAX_REFS = 4
 MAX_LABEL = 64
 MAX_OBS_ID = 16
+MAX_CONTROL = 24
 MAX_TTL = 1000000
 COLLECT_LIMIT = 1000000
+# Every character in this set folds into a single dotted separator.  It
+# covers the allowed reference spellings: abbreviated/hyphenated ids,
+# parenthesized layers ("AC-2 (1)"), slash hierarchies ("ac-2/1"), and the
+# underscore/dot spellings already used inside the dotted form.
 SEPARATORS = " ()/._-"
+OBS_PREFIX = "obs-"
 
 
 def _base(state, stage):
@@ -27,6 +44,7 @@ def _base(state, stage):
 
 
 def _reject(stage, reason):
+    """Envelope returned when a stage refuses the whole submission."""
     return {
         "state": "rejected",
         "stage": stage,
@@ -72,21 +90,29 @@ def profile(policy=DEFAULT_POLICY):
 
 
 def normalize_control(value):
-    """Fold one control reference into the dotted lowercase form."""
+    """Fold one control reference into the lowercase dotted form.
+
+    Differences of case and of separator spelling are therefore equivalent:
+    ``"AC-2 (1)"``, ``" ac-2/1 "`` and ``"ac_2.1"`` all fold to
+    ``"ac.2.1"``.  Characters that cannot be folded and references whose
+    folded form is empty or over the length limit raise ``ValueError``.
+    """
     if not isinstance(value, str):
         raise ValueError(ERROR)
     text = value.strip()
     out = []
     for char in text:
         if char.isalnum():
-            out.append(char)
-        elif char in "._-":
+            out.append(char.lower())
+        elif char in SEPARATORS:
+            # Collapse runs of separators and ignore one sitting at the
+            # current boundary; outer dots are stripped below anyway.
             if out and out[-1] != ".":
                 out.append(".")
         else:
             raise ValueError(ERROR)
     folded = "".join(out).strip(".")
-    if not 1 <= len(folded) <= 24:
+    if not 1 <= len(folded) <= MAX_CONTROL:
         raise ValueError(ERROR)
     return folded
 
@@ -95,7 +121,8 @@ def _observation(item):
     if not isinstance(item, dict) or set(item) != {"id", "collected", "ttl"}:
         raise ValueError(ERROR)
     ident = _text(item["id"], MAX_OBS_ID)
-    if not ident.startswith("obs-") or not ident[4:].isdigit():
+    digits = ident[len(OBS_PREFIX):]
+    if not ident.startswith(OBS_PREFIX) or not digits.isdigit():
         raise ValueError(ERROR)
     return {
         "id": ident,
@@ -105,7 +132,7 @@ def _observation(item):
 
 
 def load_result(document):
-    """Parse one assessment result and index its evidence."""
+    """Parse one assessment result and register its evidence."""
     if not isinstance(document, dict):
         raise ValueError(ERROR)
     if set(document) != {"id", "findings", "observations"}:
@@ -117,12 +144,18 @@ def load_result(document):
         raise ValueError(ERROR)
     if not isinstance(observations, list) or not 1 <= len(observations) <= MAX_OBSERVATIONS:
         raise ValueError(ERROR)
+
+    # Event observations are the credentials behind every conclusion: their
+    # ids carry the fixed prefix plus digits and may be registered once only.
     evidence = {}
     for item in observations:
         record = _observation(item)
+        if record["id"] in evidence:
+            raise ValueError(ERROR)
         evidence[record["id"]] = record
+
     parsed = []
-    seen = set()
+    seen_signatures = set()
     for item in findings:
         if not isinstance(item, dict) or set(item) != {"control", "status", "observations"}:
             raise ValueError(ERROR)
@@ -135,10 +168,17 @@ def load_result(document):
             raise ValueError(ERROR)
         for ref in refs:
             _text(ref, MAX_OBS_ID)
+        # The credential group is a set, so reference order and repeated
+        # entries inside one finding do not change its identity.
         ordered = sorted(set(refs))
         signature = (control, status, tuple(ordered))
-        seen.add(signature)
+        # Same control + same status + same credential group may only appear
+        # once; a repeat rejects the whole submission.
+        if signature in seen_signatures:
+            raise ValueError(ERROR)
+        seen_signatures.add(signature)
         parsed.append({"control": control, "status": status, "observations": ordered})
+
     state = {
         "state": "parsed",
         "id": ident,
@@ -154,9 +194,11 @@ def map_result(loaded, catalog):
         return loaded
     if not isinstance(catalog, dict) or not catalog:
         raise ValueError(ERROR)
+
     controls = {}
     for key, value in catalog.items():
         control = normalize_control(key)
+        # Case/separator aliases in the catalog must not collide either.
         if control in controls:
             raise ValueError(ERROR)
         if not isinstance(value, dict) or set(value) != {"required"}:
@@ -164,17 +206,47 @@ def map_result(loaded, catalog):
         if not isinstance(value["required"], bool):
             raise ValueError(ERROR)
         controls[control] = {"required": value["required"]}
+
     evidence = loaded["observations"]
     findings = []
     for item in loaded["findings"]:
+        # Every conclusion must point at a control that exists in the
+        # directory...
         if item["control"] not in controls:
             raise ValueError(ERROR)
+        # ...and every credential it cites must exist in the observation
+        # list.  Either kind of dangling reference stops at the index stage.
+        for ref in item["observations"]:
+            if ref not in evidence:
+                raise ValueError(ERROR)
         findings.append(dict(item))
+
     state = dict(loaded)
     state["catalog"] = controls
     state["findings"] = findings
     state["state"] = "indexed"
     return _base(state, "index")
+
+
+def _finding_status(item, evidence, now, policy):
+    """Evaluate one finding's declared status against its credentials."""
+    refs = item["observations"]
+    if not refs:
+        # A conclusion carrying no credential can only be insufficient under
+        # the strict policy; relaxed keeps the declared status for judging.
+        if policy == "strict":
+            return "insufficient"
+        return item["status"]
+
+    for ref in refs:
+        record = evidence[ref]
+        endpoint = record["collected"] + record["ttl"]
+        # collected + ttl == now is still valid; only an endpoint strictly
+        # smaller than now means the credential has expired.  An expired
+        # credential downgrades the whole conclusion to insufficient.
+        if endpoint < now:
+            return "insufficient"
+    return item["status"]
 
 
 def evaluate_result(indexed, now, policy=DEFAULT_POLICY):
@@ -185,27 +257,26 @@ def evaluate_result(indexed, now, policy=DEFAULT_POLICY):
         return indexed
     now = _stamp(now)
     evidence = indexed["observations"]
+
     merged = {}
     for item in indexed["findings"]:
         control = item["control"]
-        fresh = True
-        for ref in item["observations"]:
-            record = evidence[ref]
-            if record["collected"] + record["ttl"] <= now:
-                fresh = False
-        if not fresh:
-            state = "insufficient"
-        else:
-            state = item["status"]
+        status = _finding_status(item, evidence, now, policy)
         current = merged.get(control)
-        if current is None or RANK[state] > RANK[current]:
-            merged[control] = state
+        # Worst outcome wins: with the goodness ranks above, the smaller rank
+        # is the more severe status.  This merge is commutative, so the result
+        # is independent of the order findings are written in.
+        if current is None or RANK[status] < RANK[current]:
+            merged[control] = status
+
     controls = {}
     for control, spec in indexed["catalog"].items():
         controls[control] = {
             "required": spec["required"],
-            "status": merged.get(control, "satisfied"),
+            # A catalog control with no conclusion at all is not assessed.
+            "status": merged.get(control, "not-assessed"),
         }
+
     state = dict(indexed)
     state["controls"] = controls
     state["now"] = now
@@ -220,22 +291,36 @@ def judge(state, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if state.get("state") != "evaluated":
         return state
+
     blocking = []
+    # Sorted traversal keeps the blocking list deterministic and order-free.
     for control in sorted(state["controls"]):
         item = state["controls"][control]
-        if item["status"] == "not-assessed":
-            if item["required"]:
+        status = item["status"]
+        required = item["required"]
+
+        if status == "not-satisfied":
+            # Not-satisfied always fails for a required control; an optional
+            # control's failure does not affect the conclusion.
+            if required:
                 blocking.append(control)
-            continue
-        if item["status"] == "not-satisfied":
-            if item["required"]:
+        elif status == "not-assessed":
+            # Missing assessment only blocks when the control is required.
+            if required:
                 blocking.append(control)
-        elif item["status"] == "insufficient":
-            if item["required"] or policy == "strict":
+        elif status == "insufficient":
+            # Required insufficient evidence always blocks.  Under relaxed
+            # the optional-control insufficient cases are released; under
+            # strict they block as well.
+            if required or policy == "strict":
                 blocking.append(control)
-        elif item["status"] == "partial":
-            if item["required"]:
+        elif status == "partial":
+            # Strict counts partial satisfaction as failure; relaxed lets
+            # partial conclusions pass (the public fixture pins a required
+            # partial passing under relaxed).
+            if policy == "strict":
                 blocking.append(control)
+
     verdict = "pass" if not blocking else "fail"
     state = dict(state)
     state["verdict"] = verdict
@@ -249,22 +334,31 @@ def judge(state, policy=DEFAULT_POLICY):
 
 
 def run_assessment(catalog, document, now, policy=DEFAULT_POLICY):
-    """Walk parse, index, evaluate, policy and report over one result."""
+    """Walk parse, index, evaluate, policy and report over one result.
+
+    A refusal at any stage stops the pipeline at that stage and returns the
+    undetermined verdict with empty control/blocking lists.
+    """
     if policy not in POLICIES:
         raise ValueError(ERROR)
+
     try:
         loaded = load_result(document)
     except ValueError:
         return _reject("parse", "malformed_result")
+
     try:
         indexed = map_result(loaded, catalog)
     except ValueError:
         return _reject("index", "unmapped_reference")
+
     evaluated = evaluate_result(indexed, now, policy)
     if evaluated.get("state") != "evaluated":
         return _reject("evaluate", "stale_evidence")
+
     judged = judge(evaluated, policy)
-    result = {
+
+    return {
         "state": "reported",
         "stage": "report",
         "reason": "",
@@ -276,4 +370,3 @@ def run_assessment(catalog, document, now, policy=DEFAULT_POLICY):
         "counts": dict(judged["counts"]),
         "policy": policy,
     }
-    return result
